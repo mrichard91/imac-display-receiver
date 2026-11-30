@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::net::{self, FramedReader, FramedWriter, Inbound, NetError};
+use crate::net::{self, FrameDecision, FramedReader, FramedWriter, Inbound, NetError};
 use crate::pipeline::{CounterSnapshot, Counters, Pipeline, PipelineConfig, PipelineEvent};
 use crate::protocol::{
     CODEC_HEVC_MAIN, FrameHeader, Hello, Message, PROTOCOL_VERSION, Reason, Stats, StreamStart,
@@ -211,6 +211,22 @@ impl Core {
         }
     }
 
+    /// Cheap preflight before allocating a `gst::Buffer` for a `FRAME` payload.
+    pub fn preflight_frame(&self, header: &FrameHeader) -> FrameDecision {
+        match self.state {
+            State::HelloSent => FrameDecision::Reject("FRAME before STREAM_START"),
+            State::Paused | State::Closed => FrameDecision::Discard,
+            State::WaitKeyframe if !header.is_keyframe() => FrameDecision::Discard,
+            State::WaitKeyframe | State::Streaming => FrameDecision::Accept,
+        }
+    }
+
+    pub fn finish_push(&mut self, now: Instant) {
+        if self.state != State::Closed {
+            self.last_rx = now;
+        }
+    }
+
     pub fn on_pipeline_event(
         &mut self,
         event: PipelineEvent,
@@ -263,10 +279,19 @@ impl Core {
     /// Timers: liveness, STREAM_START timeout, keyframe wait, speed-test
     /// timeout and STATS. `counters` is `None` while no pipeline runs.
     pub fn on_tick(&mut self, now: Instant, counters: Option<CounterSnapshot>) -> Vec<Command> {
+        self.on_tick_with_pushing(now, counters, false)
+    }
+
+    pub fn on_tick_with_pushing(
+        &mut self,
+        now: Instant,
+        counters: Option<CounterSnapshot>,
+        pushing: bool,
+    ) -> Vec<Command> {
         if self.state == State::Closed {
             return vec![];
         }
-        if now.saturating_duration_since(self.last_rx) >= LIVENESS_TIMEOUT {
+        if !pushing && now.saturating_duration_since(self.last_rx) >= LIVENESS_TIMEOUT {
             // §6.5: the peer is presumed gone, so no GOODBYE.
             log::warn!("[net] nothing received for {LIVENESS_TIMEOUT:?}; peer is dead");
             self.state = State::Closed;
@@ -439,19 +464,21 @@ impl Core {
 struct Live {
     core: Core,
     pipeline: Option<Pipeline>,
+    pipeline_gen: u64,
     counters: Arc<Counters>,
-    cfg: PipelineConfig,
 }
 
 #[derive(Default)]
 struct Outbox {
     messages: Vec<Message>,
+    drop_pipelines: Vec<Pipeline>,
+    start_pipeline: Option<(u32, u32, u64, Arc<Counters>)>,
     close: bool,
 }
 
 impl Live {
-    /// Applies pipeline commands now; queues messages and Close for the
-    /// caller to perform after releasing the lock.
+    /// Applies state/counter updates under the lock; defers socket writes and
+    /// GStreamer pipeline creation/teardown until after the lock is released.
     fn execute(&mut self, cmds: Vec<Command>, outbox: &mut Outbox) {
         let mut queue = VecDeque::from(cmds);
         while let Some(cmd) = queue.pop_front() {
@@ -460,40 +487,40 @@ impl Live {
                 Command::Close => {
                     // Stop now rather than after the GOODBYE write, which
                     // can block on a peer that stopped reading.
-                    self.stop_pipeline();
+                    self.take_pipeline(&mut outbox.drop_pipelines);
+                    outbox.start_pipeline = None;
                     outbox.close = true;
                 }
-                Command::StopPipeline => self.stop_pipeline(),
+                Command::StopPipeline => {
+                    self.take_pipeline(&mut outbox.drop_pipelines);
+                    outbox.start_pipeline = None;
+                }
                 Command::StartPipeline {
                     width,
                     height,
                     new_stream,
                 } => {
-                    self.pipeline = None;
+                    self.take_pipeline(&mut outbox.drop_pipelines);
                     if new_stream {
                         self.counters = Arc::new(Counters::default());
                     } else {
                         // AUs in the old appsrc/decoder will never decode.
                         self.counters.forget_inflight();
                     }
-                    match Pipeline::new(width, height, &self.cfg, self.counters.clone()) {
-                        Ok(p) => self.pipeline = Some(p),
-                        Err(e) => queue.extend(self.core.on_pipeline_event(
-                            PipelineEvent::Fatal(format!("{e:#}")),
-                            Instant::now(),
-                            0,
-                        )),
-                    }
+                    outbox.start_pipeline =
+                        Some((width, height, self.pipeline_gen, self.counters.clone()));
                 }
             }
         }
     }
 
-    /// Dropping the pipeline sets it to NULL, which also makes a push the
-    /// reader thread is blocked in return `Flushing`. Nothing else wakes it
-    /// once a downstream error has stopped `appsrc`'s streaming task.
-    fn stop_pipeline(&mut self) {
-        self.pipeline = None;
+    /// Taking the pipeline so it can be dropped outside `live` sets it to NULL,
+    /// which also makes a blocked `appsrc.push_buffer` return `Flushing`.
+    fn take_pipeline(&mut self, drop_pipelines: &mut Vec<Pipeline>) {
+        self.pipeline_gen += 1;
+        if let Some(p) = self.pipeline.take() {
+            drop_pipelines.push(p);
+        }
     }
 }
 
@@ -501,8 +528,19 @@ struct Shared {
     live: Mutex<Live>,
     writer: Mutex<FramedWriter<TcpStream>>,
     socket: TcpStream,
+    cfg: PipelineConfig,
     closed: AtomicBool,
+    pushing: AtomicBool,
     slot: Arc<Slot>,
+}
+
+struct PushGuard<'a>(&'a Shared);
+
+impl Drop for PushGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.live).core.finish_push(Instant::now());
+        self.0.pushing.store(false, Ordering::SeqCst);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -510,7 +548,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Runs `f` under the lock, then sends what it produced.
+    /// Runs `f` under the lock, then performs I/O and pipeline changes outside it.
     fn with_live<R>(&self, f: impl FnOnce(&mut Live) -> (R, Vec<Command>)) -> R {
         let mut outbox = Outbox::default();
         let result = {
@@ -524,6 +562,7 @@ impl Shared {
     }
 
     fn flush(&self, outbox: Outbox) {
+        drop(outbox.drop_pipelines);
         if !outbox.messages.is_empty() && !self.is_closed() {
             let mut writer = lock(&self.writer);
             for msg in &outbox.messages {
@@ -537,13 +576,44 @@ impl Shared {
         }
         if outbox.close {
             self.close();
+            return;
+        }
+        if let Some((width, height, expected_gen, counters)) = outbox.start_pipeline
+            && !self.is_closed()
+        {
+            match Pipeline::new(width, height, &self.cfg, counters) {
+                Ok(p) => {
+                    let discarded = {
+                        let mut live = lock(&self.live);
+                        if !self.is_closed() && live.pipeline_gen == expected_gen {
+                            live.pipeline = Some(p);
+                            None
+                        } else {
+                            Some(p)
+                        }
+                    };
+                    drop(discarded);
+                }
+                Err(e) => {
+                    self.with_live(|live| {
+                        (
+                            (),
+                            live.core.on_pipeline_event(
+                                PipelineEvent::Fatal(format!("{e:#}")),
+                                Instant::now(),
+                                0,
+                            ),
+                        )
+                    });
+                }
+            }
         }
     }
 
     fn send(&self, msg: &Message) {
         self.flush(Outbox {
             messages: vec![msg.clone()],
-            close: false,
+            ..Outbox::default()
         });
     }
 
@@ -554,11 +624,14 @@ impl Shared {
             let _ = self.socket.shutdown(Shutdown::Both);
             // ...and its pending push, on every close path (including a
             // failed write), so the session can always end.
-            {
+            let dropped = {
                 let mut live = lock(&self.live);
                 live.core.on_closed();
-                live.stop_pipeline();
-            }
+                let mut dropped = Vec::new();
+                live.take_pipeline(&mut dropped);
+                dropped
+            };
+            drop(dropped);
             self.slot.mark_closing();
         }
     }
@@ -598,12 +671,14 @@ fn serve(
         live: Mutex::new(Live {
             core: Core::new(hello.panel_width_px, hello.panel_height_px, Instant::now()),
             pipeline: None,
+            pipeline_gen: 0,
             counters: Arc::new(Counters::default()),
-            cfg: cfg.clone(),
         }),
         writer: Mutex::new(writer),
         socket: socket.try_clone()?,
+        cfg: cfg.clone(),
         closed: AtomicBool::new(false),
+        pushing: AtomicBool::new(false),
         slot,
     });
 
@@ -620,13 +695,16 @@ fn serve(
     ticker.thread().unpark();
     let _ = ticker.join();
     // Stop decoding and release the panel before listening again (§7.1).
-    lock(&shared.live).pipeline = None;
+    let leftover = lock(&shared.live).pipeline.take();
+    drop(leftover);
     Ok(())
 }
 
 fn read_loop(shared: &Shared, mut reader: FramedReader<TcpStream>) {
     loop {
-        let inbound = match reader.read() {
+        let inbound = match reader
+            .read_with_frame_filter(|h| lock(&shared.live).core.preflight_frame(h))
+        {
             Ok(inbound) => inbound,
             Err(e) => {
                 if !shared.is_closed() {
@@ -655,6 +733,12 @@ fn read_loop(shared: &Shared, mut reader: FramedReader<TcpStream>) {
                 live.core.on_speed_test_data(test_id, filler_len, now);
                 ((), vec![])
             }),
+            Inbound::DiscardedFrame(header) => {
+                shared.with_live(|live| {
+                    let (_, cmds) = live.core.on_frame(&header, now);
+                    ((), cmds)
+                });
+            }
             Inbound::Frame { header, au } => {
                 let target = shared.with_live(|live| {
                     let (verdict, cmds) = live.core.on_frame(&header, now);
@@ -668,10 +752,12 @@ fn read_loop(shared: &Shared, mut reader: FramedReader<TcpStream>) {
                 });
                 // Blocks while the decoder is behind: this is the TCP
                 // backpressure of §8. Teardown unblocks it with Flushing.
-                if let Some((sink, pts_ns)) = target
-                    && let Err(e) = sink.push(au, pts_ns)
-                {
-                    log::debug!("[gst] push refused: {e:?}");
+                if let Some((sink, pts_ns)) = target {
+                    shared.pushing.store(true, Ordering::SeqCst);
+                    let _guard = PushGuard(shared);
+                    if let Err(e) = sink.push(au, pts_ns) {
+                        log::debug!("[gst] push refused: {e:?}");
+                    }
                 }
             }
         }
@@ -693,6 +779,7 @@ fn tick_loop(shared: &Shared) {
                 mono_us: net::mono_us(),
             });
         }
+        let pushing = shared.pushing.load(Ordering::SeqCst);
         shared.with_live(|live| {
             let mut events = Vec::new();
             if let Some(p) = &live.pipeline {
@@ -706,7 +793,7 @@ fn tick_loop(shared: &Shared) {
                 cmds.extend(live.core.on_pipeline_event(ev, now, decoded));
             }
             let counters = live.pipeline.as_ref().map(|_| live.counters.snapshot());
-            cmds.extend(live.core.on_tick(now, counters));
+            cmds.extend(live.core.on_tick_with_pushing(now, counters, pushing));
             ((), cmds)
         });
     }
@@ -888,6 +975,54 @@ mod tests {
         assert!(core.on_tick(t0 + 1999 * MS, None).is_empty());
         assert_eq!(core.on_tick(t0 + 2000 * MS, None), vec![Command::Close]);
         assert_eq!(core.state(), State::Closed);
+    }
+
+    #[test]
+    fn liveness_timeout_is_held_off_while_pushing() {
+        let t0 = Instant::now();
+        let mut core = Core::new(1920, 1080, t0);
+        core.on_message(start_msg(1, 1920, 1080), t0);
+        core.on_frame(&frame(0, true), t0);
+        assert!(
+            core.on_tick_with_pushing(t0 + 5000 * MS, None, true)
+                .is_empty()
+        );
+        assert_eq!(core.state(), State::Streaming);
+        core.finish_push(t0 + 5000 * MS);
+        assert!(
+            core.on_tick_with_pushing(t0 + 6999 * MS, None, false)
+                .is_empty()
+        );
+        assert_eq!(
+            core.on_tick_with_pushing(t0 + 7000 * MS, None, false),
+            vec![Command::Close]
+        );
+    }
+
+    #[test]
+    fn preflight_frame_matches_state() {
+        let t0 = Instant::now();
+        let mut core = Core::new(1920, 1080, t0);
+        assert!(matches!(
+            core.preflight_frame(&frame(1, true)),
+            FrameDecision::Reject(_)
+        ));
+        core.on_message(start_msg(1, 1920, 1080), t0);
+        assert_eq!(
+            core.preflight_frame(&frame(1, false)),
+            FrameDecision::Discard
+        );
+        assert_eq!(core.preflight_frame(&frame(2, true)), FrameDecision::Accept);
+        core.on_frame(&frame(2, true), t0);
+        assert_eq!(
+            core.preflight_frame(&frame(3, false)),
+            FrameDecision::Accept
+        );
+        core.on_message(Message::StreamStop { stream_id: 1 }, t0);
+        assert_eq!(
+            core.preflight_frame(&frame(4, true)),
+            FrameDecision::Discard
+        );
     }
 
     #[test]

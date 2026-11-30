@@ -99,7 +99,7 @@ fn main() -> Result<()> {
             continue;
         };
         let (hello, cfg, slot) = (hello.clone(), cfg.clone(), slot.clone());
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("idp-session".into())
             .spawn(move || {
                 if !slot.try_acquire(HANDOVER_WAIT) {
@@ -110,7 +110,10 @@ fn main() -> Result<()> {
                 log::info!("[net] {peer}: connected");
                 session::run(socket, peer, &hello, &cfg, slot);
                 log::info!("[net] listening");
-            })?;
+            })
+        {
+            log::error!("[net] {peer}: failed to spawn session thread: {e}");
+        }
     }
     Ok(())
 }

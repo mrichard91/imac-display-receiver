@@ -309,7 +309,10 @@ pub struct SpeedTestResult {
 impl SpeedTestResult {
     /// Throughput per §6.9 step 5; `None` when nothing was timed.
     pub fn kbit_per_s(&self) -> Option<u64> {
-        (self.elapsed_us > 0).then(|| self.bytes_received * 8 * 1000 / self.elapsed_us)
+        (self.elapsed_us > 0).then(|| {
+            let kbps = u128::from(self.bytes_received) * 8 * 1000 / u128::from(self.elapsed_us);
+            kbps.min(u128::from(u64::MAX)) as u64
+        })
     }
 }
 
@@ -1079,5 +1082,16 @@ mod tests {
         assert_eq!(FrameHeader::parse(&h.encode()), h);
         assert!(h.is_keyframe());
         assert_eq!(FrameHeader::message_header(4).unwrap().length, 16);
+    }
+
+    #[test]
+    fn speed_test_kbit_per_s_does_not_overflow_u64() {
+        let r = SpeedTestResult {
+            test_id: 1,
+            status: SPEED_TEST_OK,
+            bytes_received: u64::MAX / 100,
+            elapsed_us: 1_000_000,
+        };
+        assert!(r.kbit_per_s().is_some());
     }
 }
