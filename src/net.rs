@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -20,10 +20,77 @@ use crate::protocol::{
 
 const READ_BUFFER: usize = 256 * 1024;
 const SCRATCH_LEN: usize = 64 * 1024;
+const POOL_MAX_BUFFERS: usize = 8;
+const POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Longest valid control payload: HELLO's fixed part plus a maximal string.
 const MAX_CONTROL_LEN: u32 = 38 + u16::MAX as u32;
 /// Bounds how long a heartbeat or PONG may block on a peer that stopped reading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reusable backing buffers for decoded-input `gst::Buffer`s, avoiding per-frame
+/// `mmap`/`munmap` and page-fault churn at 5K bitrates.
+#[derive(Default)]
+struct BufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl BufferPool {
+    fn take(&self, len: usize) -> PooledSlice {
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut buf = if let Some(pos) = guard.iter().position(|b| b.capacity() >= len) {
+            guard.swap_remove(pos)
+        } else {
+            guard.pop().unwrap_or_default()
+        };
+        drop(guard);
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        PooledSlice {
+            buf,
+            len,
+            pool: Arc::downgrade(&self.buffers),
+        }
+    }
+}
+
+struct PooledSlice {
+    buf: Vec<u8>,
+    len: usize,
+    pool: Weak<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsMut<[u8]> for PooledSlice {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for PooledSlice {
+    fn drop(&mut self) {
+        if self.buf.capacity() > POOL_MAX_BYTES {
+            return;
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            let mut guard = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() < POOL_MAX_BUFFERS {
+                guard.push(std::mem::take(&mut self.buf));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDecision {
+    Accept,
+    Discard,
+    Reject(&'static str),
+}
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -47,6 +114,7 @@ pub enum Inbound {
         header: FrameHeader,
         au: gst::Buffer,
     },
+    DiscardedFrame(FrameHeader),
     SpeedTestData {
         test_id: u32,
         filler_len: u64,
@@ -57,6 +125,7 @@ pub struct FramedReader<R> {
     inner: BufReader<R>,
     payload: Vec<u8>,
     scratch: Box<[u8]>,
+    pool: BufferPool,
     /// (message type, part) already logged for non-zero reserved bits; once
     /// each keeps a misbehaving sender from logging on every FRAME.
     reserved_logged: HashSet<(u8, &'static str)>,
@@ -69,11 +138,22 @@ impl<R: Read> FramedReader<R> {
             inner: BufReader::with_capacity(READ_BUFFER, inner),
             payload: Vec::new(),
             scratch: vec![0u8; SCRATCH_LEN].into_boxed_slice(),
+            pool: BufferPool::default(),
             reserved_logged: HashSet::new(),
         }
     }
 
     pub fn read(&mut self) -> Result<Inbound, NetError> {
+        self.read_with_frame_filter(|_| FrameDecision::Accept)
+    }
+
+    /// Reads the next message, consulting `filter` after parsing `FrameHeader`
+    /// so discarded or invalid `FRAME` payloads are skipped without allocating
+    /// a `gst::Buffer`.
+    pub fn read_with_frame_filter(
+        &mut self,
+        filter: impl FnOnce(&FrameHeader) -> FrameDecision,
+    ) -> Result<Inbound, NetError> {
         let mut header_bytes = [0u8; HEADER_LEN];
         self.read_exact(&mut header_bytes)?;
         let header = Header::parse(&header_bytes)?;
@@ -86,11 +166,22 @@ impl<R: Read> FramedReader<R> {
                 let mut prefix = [0u8; FrameHeader::LEN];
                 self.read_prefix(header.msg_type, len, &mut prefix)?;
                 self.check_reserved(header.msg_type, &prefix);
-                let au = self.read_into_gst_buffer(len as usize - FrameHeader::LEN)?;
-                Ok(Inbound::Frame {
-                    header: FrameHeader::parse(&prefix),
-                    au,
-                })
+                let frame_header = FrameHeader::parse(&prefix);
+                let au_len = len as usize - FrameHeader::LEN;
+                match filter(&frame_header) {
+                    FrameDecision::Accept => {
+                        let au = self.read_into_gst_buffer(au_len)?;
+                        Ok(Inbound::Frame {
+                            header: frame_header,
+                            au,
+                        })
+                    }
+                    FrameDecision::Discard => {
+                        self.discard(au_len as u64)?;
+                        Ok(Inbound::DiscardedFrame(frame_header))
+                    }
+                    FrameDecision::Reject(why) => Err(ProtocolError::Invalid(why).into()),
+                }
             }
             msg_type::SPEED_TEST_DATA => {
                 let mut prefix = [0u8; SpeedTestDataHeader::LEN];
@@ -153,17 +244,9 @@ impl<R: Read> FramedReader<R> {
     }
 
     fn read_into_gst_buffer(&mut self, len: usize) -> Result<gst::Buffer, NetError> {
-        let mut buffer = gst::Buffer::with_size(len).map_err(|e| NetError::Alloc(e.to_string()))?;
-        {
-            let buffer = buffer
-                .get_mut()
-                .expect("freshly allocated buffer is unique");
-            let mut map = buffer
-                .map_writable()
-                .map_err(|e| NetError::Alloc(e.to_string()))?;
-            self.read_exact(&mut map)?;
-        }
-        Ok(buffer)
+        let mut slice = self.pool.take(len);
+        self.read_exact(slice.as_mut())?;
+        Ok(gst::Buffer::from_mut_slice(slice))
     }
 
     fn discard(&mut self, mut remaining: u64) -> Result<(), NetError> {
@@ -391,5 +474,69 @@ mod tests {
         let mut wire = Message::Heartbeat { mono_us: 1 }.to_bytes();
         wire.truncate(10);
         assert!(matches!(reader(wire).read(), Err(NetError::Closed)));
+    }
+
+    #[test]
+    fn frame_filter_discards_and_rejects_without_buffering_au() {
+        let mut w = FramedWriter::new(Vec::new());
+        let delta = FrameHeader {
+            pts_us: 1,
+            fflags: 0,
+        };
+        let key = FrameHeader {
+            pts_us: 2,
+            fflags: FFLAG_KEYFRAME,
+        };
+        w.send_frame(delta, &[1, 2, 3, 4]).unwrap();
+        w.send_frame(key, &[5, 6, 7, 8]).unwrap();
+        let mut r = reader(w.get_ref().clone());
+        assert!(matches!(
+            r.read_with_frame_filter(|h| {
+                if h.is_keyframe() {
+                    FrameDecision::Accept
+                } else {
+                    FrameDecision::Discard
+                }
+            })
+            .unwrap(),
+            Inbound::DiscardedFrame(h) if h == delta
+        ));
+        match r.read_with_frame_filter(|_| FrameDecision::Accept).unwrap() {
+            Inbound::Frame { header, au } => {
+                assert_eq!(header, key);
+                assert_eq!(au.map_readable().unwrap().as_slice(), &[5, 6, 7, 8]);
+            }
+            other => panic!("expected frame, got {other:?}"),
+        }
+
+        // Reject does not even need the payload bytes on the wire.
+        let mut head = [0u8; HEADER_LEN + FrameHeader::LEN];
+        head[..HEADER_LEN].copy_from_slice(&Header::new(msg_type::FRAME, 12 + 1_000_000).encode());
+        head[HEADER_LEN..].copy_from_slice(&key.encode());
+        let mut r = reader(head.to_vec());
+        assert!(matches!(
+            r.read_with_frame_filter(|_| FrameDecision::Reject("bad state")),
+            Err(NetError::Protocol(ProtocolError::Invalid("bad state")))
+        ));
+    }
+
+    #[test]
+    fn buffer_pool_reuses_dropped_buffers() {
+        gst::init().unwrap();
+        let mut w = FramedWriter::new(Vec::new());
+        let key = FrameHeader {
+            pts_us: 1,
+            fflags: FFLAG_KEYFRAME,
+        };
+        w.send_frame(key, &[0xAA; 1024]).unwrap();
+        w.send_frame(key, &[0xBB; 512]).unwrap();
+        let mut r = reader(w.get_ref().clone());
+        let first = r.read().unwrap();
+        drop(first);
+        assert_eq!(r.pool.buffers.lock().unwrap().len(), 1);
+        let second = r.read().unwrap();
+        assert_eq!(r.pool.buffers.lock().unwrap().len(), 0);
+        drop(second);
+        assert_eq!(r.pool.buffers.lock().unwrap().len(), 1);
     }
 }

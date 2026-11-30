@@ -16,8 +16,9 @@ use gst::prelude::*;
 /// Hardware decoders first; `avdec_h265` (libav) is the software fallback.
 const DECODER_PREFERENCE: [&str; 3] = ["vah265dec", "vaapih265dec", "avdec_h265"];
 const SOFTWARE_DECODERS: [&str; 2] = ["avdec_h265", "libde265dec"];
-/// Encoded AUs `appsrc` holds before `push` blocks.
-const APPSRC_MAX_BUFFERS: u64 = 4;
+/// Encoded AUs `appsrc` holds before `push` blocks. Two buffers allow
+/// reader/decoder overlap while keeping queuing latency well under 50 ms (§8).
+const APPSRC_MAX_BUFFERS: u64 = 2;
 const INFLIGHT_LIMIT: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -129,6 +130,14 @@ impl Counters {
         inflight.push_back((pts_ns, now));
     }
 
+    fn on_push_failed(&self, pts_ns: u64) {
+        self.pushed.fetch_sub(1, Ordering::Relaxed);
+        let mut inflight = self.lock_inflight();
+        if let Some(pos) = inflight.iter().rposition(|&(pts, _)| pts == pts_ns) {
+            inflight.remove(pos);
+        }
+    }
+
     fn on_decoded(&self, pts_ns: Option<u64>) {
         self.decoded.fetch_add(1, Ordering::Relaxed);
         let Some(pts_ns) = pts_ns else { return };
@@ -175,7 +184,11 @@ impl FrameSink {
             .expect("AU buffer is uniquely owned")
             .set_pts(gst::ClockTime::from_nseconds(pts_ns));
         self.counters.on_pushed(pts_ns, Instant::now());
-        self.appsrc.push_buffer(au).map(|_| ())
+        if let Err(err) = self.appsrc.push_buffer(au) {
+            self.counters.on_push_failed(pts_ns);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -408,6 +421,16 @@ mod tests {
         c.on_decoded(Some(10));
         let s = c.snapshot();
         assert_eq!((s.pushed, s.decoded, s.waiting), (7, 1, 1));
+    }
+
+    #[test]
+    fn failed_push_rolls_back_counters_and_inflight() {
+        let c = Counters::default();
+        let t0 = Instant::now();
+        c.on_pushed(10, t0);
+        c.on_push_failed(10);
+        let s = c.snapshot();
+        assert_eq!((s.pushed, s.waiting), (0, 0));
     }
 
     /// `frames` HEVC access units (Annex-B, AU-aligned) from x265enc.

@@ -19,7 +19,13 @@ pub struct IdleScreen {
     height: u32,
     name: String,
     port: u16,
-    shown: Mutex<Option<Shown>>,
+    state: Mutex<IdleState>,
+}
+
+enum IdleState {
+    Hidden,
+    Shown(Shown),
+    Failed,
 }
 
 struct Shown {
@@ -61,49 +67,66 @@ impl IdleScreen {
             height,
             name: name.to_owned(),
             port,
-            shown: Mutex::new(None),
+            state: Mutex::new(IdleState::Hidden),
         })
     }
 
     pub fn show(&self) {
-        let mut shown = self.lock();
-        if shown.is_some() {
+        let text = idle_text(&self.name, self.port, &local_addresses());
+        let mut state = self.lock();
+        if matches!(*state, IdleState::Shown(_)) {
             return;
         }
-        let text = idle_text(&self.name, self.port, &local_addresses());
         match self.build(&text) {
             Ok(s) => {
                 log::info!("[display] idle screen up");
                 log::debug!("[display] idle text: {text:?}");
-                *shown = Some(s);
+                *state = IdleState::Shown(s);
             }
-            Err(e) => log::warn!("[display] idle screen failed: {e:#}"),
+            Err(e) => {
+                log::warn!("[display] idle screen failed: {e:#}");
+                *state = IdleState::Failed;
+            }
         }
     }
 
     pub fn hide(&self) {
-        if self.lock().take().is_some() {
+        let prev = std::mem::replace(&mut *self.lock(), IdleState::Hidden);
+        if matches!(prev, IdleState::Shown(_)) {
             log::info!("[display] idle screen down");
         }
     }
 
     /// Picks up address changes (DHCP, a Thunderbolt cable plugged in) and
-    /// drops the screen if its pipeline failed.
+    /// restarts the idle screen if its pipeline previously stopped.
     pub fn refresh(&self) {
-        let mut shown = self.lock();
-        let Some(s) = shown.as_mut() else { return };
-        if let Some(bus) = s.pipeline.bus()
-            && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
-            && let gst::MessageView::Error(e) = msg.view()
-        {
-            log::warn!("[display] idle screen stopped: {}", e.error());
-            *shown = None;
-            return;
-        }
         let text = idle_text(&self.name, self.port, &local_addresses());
-        if text != s.text {
-            s.overlay.set_property("text", &text);
-            s.text = text;
+        let mut state = self.lock();
+        match &mut *state {
+            IdleState::Hidden => return,
+            IdleState::Shown(s) => {
+                if let Some(bus) = s.pipeline.bus()
+                    && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                    && let gst::MessageView::Error(e) = msg.view()
+                {
+                    log::warn!("[display] idle screen stopped: {}", e.error());
+                    *state = IdleState::Failed;
+                } else {
+                    if text != s.text {
+                        s.overlay.set_property("text", &text);
+                        s.text = text;
+                    }
+                    return;
+                }
+            }
+            IdleState::Failed => {}
+        }
+        match self.build(&text) {
+            Ok(s) => {
+                log::info!("[display] idle screen up");
+                *state = IdleState::Shown(s);
+            }
+            Err(e) => log::warn!("[display] idle screen failed: {e:#}"),
         }
     }
 
@@ -135,8 +158,8 @@ impl IdleScreen {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Shown>> {
-        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, IdleState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
